@@ -35,6 +35,45 @@ JINA_DELAY_SECONDS = 2
 # 抓回來的內文最多保留幾個字（太長 Groq 會超出 context window）
 MAX_CONTENT_LENGTH = 3000
 
+# Jina 暫時性錯誤（逾時、429、5xx）重試一次前要等的秒數
+JINA_RETRY_DELAY_SECONDS = 5
+
+# 直接抓原網頁（不經 Jina）時用的瀏覽器 User-Agent
+DIRECT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml",
+}
+
+# 這些網域跳過 Jina、直接抓原網頁。
+# tomshardware.com：Jina 自 2026-11-06 起對匿名使用者回 403 AbuseAlleviationError，
+# 導致 Tom's 全文抓取歸零；直接抓網頁則正常。
+DIRECT_FETCH_DOMAINS = ("tomshardware.com",)
+
+# 付費牆文章只保留導言時，附在內文最後的標記。
+# classify_completeness() 看到它就標成 partial，不會誤標 full。
+PAYWALL_NOTE = "[付費牆：此來源僅提供導言，非全文]"
+
+# DIGITIMES 付費牆的特徵：單獨一行 LOGIN、Register for FREE、requires paid subscription
+_DIGITIMES_PAYWALL_RE = re.compile(
+    r'^\s*LOGIN\s*$|Register for FREE|requires paid subscription',
+    re.IGNORECASE | re.MULTILINE,
+)
+# DIGITIMES 內文結束後的側欄起點（之後都是推薦連結）
+_DIGITIMES_TAIL_RE = re.compile(r'^\s*Picks for you\s*$', re.IGNORECASE | re.MULTILINE)
+
+# Markdown 連結 [文字](網址)，用來把連結換成純文字再量長度
+_MD_LINK_TEXT_RE = re.compile(r'\[([^\]]*)\]\([^)]*\)')
+
+# 直接抓網頁時要丟掉的網站樣板段落
+_DIRECT_BOILERPLATE_RE = re.compile(
+    r"Download the Tom's Hardware app|Get Tom's Hardware's best news"
+    r"|straight to your inbox|Sign up to receive|Follow Tom's Hardware",
+    re.IGNORECASE,
+)
+
 
 _JINA_META_RE   = re.compile(r'^(Title|URL Source|Published Time|Markdown Content):.*$', re.MULTILINE)
 _NAV_LINK_RE    = re.compile(r'^\s*\[.+?\]\(.+?\)\s*$')
@@ -225,9 +264,12 @@ def classify_completeness(full_content: str, summary: str = "") -> str:
     """
     Classify how complete an article's content is.
     - full:          full_content >= 500 chars (real article body)
-    - partial:       full_content 50–499 chars (paywall truncation)
+    - partial:       full_content 50–499 chars (paywall truncation),
+                     or any content carrying PAYWALL_NOTE (lead paragraph only)
     - headline_only: full_content absent or < 50 chars
     """
+    if PAYWALL_NOTE in (full_content or ""):
+        return "partial"   # 付費牆只拿到導言，不論長短都不算全文
     length = len((full_content or "").strip())
     if length >= 500:
         return "full"
@@ -271,45 +313,151 @@ def _fetch_sec_content(url: str) -> str:
         return ""
 
 
+def _extract_digitimes(text: str) -> str:
+    """
+    DIGITIMES 專用清理：
+    - 去掉文章標題（# 開頭）之前的導覽列、廣告連結
+    - 去掉 "Picks for you" 之後的推薦側欄
+    - 有付費牆時只保留標題與導言，並附上 PAYWALL_NOTE
+      （2026-11 檢查：69 篇裡 68 篇是付費文章，網站只給一句導言）
+    免費文章（沒有付費牆特徵）保留完整內文。
+    """
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("# "):
+            lines = lines[i:]
+            break
+    body = "\n".join(lines)
+
+    tail = _DIGITIMES_TAIL_RE.search(body)
+    if tail:
+        body = body[:tail.start()]
+
+    paywall = _DIGITIMES_PAYWALL_RE.search(body)
+    if not paywall:
+        return body.strip()
+
+    kept = []
+    for line in body[:paywall.start()].splitlines():
+        stripped = line.strip()
+        if stripped.startswith("# "):
+            kept.append(stripped)                      # 標題
+        else:
+            plain = _MD_LINK_TEXT_RE.sub(r"\1", stripped).strip()   # [文字](網址) → 文字
+            if len(plain) >= 80:
+                kept.append(plain)                     # 導言段落（作者、日期、連結行都短於 80 字）
+    if not kept:
+        return ""
+    return "\n\n".join(kept + [PAYWALL_NOTE])
+
+
+def _fetch_direct(url: str) -> str:
+    """
+    不經 Jina，直接抓原網頁 HTML，取出正文段落（<p>、<h2>、<h3>）。
+    正文容器依序找：#article-body（Tom's Hardware）→ <article> → <main> → 整頁。
+    失敗回傳空字串。
+    """
+    try:
+        resp = requests.get(url, headers=DIRECT_HEADERS, timeout=20)
+        resp.raise_for_status()
+    except Exception as e:
+        print(f"      ↳ 直接抓取失敗：{type(e).__name__} {str(e)[:120]}")
+        return ""
+
+    soup = BeautifulSoup(resp.text, "lxml")
+    for tag in soup(["script", "style", "aside", "figure", "nav", "footer", "form"]):
+        tag.decompose()
+    container = (
+        soup.select_one("#article-body")
+        or soup.find("article")
+        or soup.find("main")
+        or soup
+    )
+
+    parts = []
+    for el in container.find_all(["p", "h2", "h3"]):
+        text = el.get_text(" ", strip=True)
+        if el.name in ("h2", "h3"):
+            if 3 <= len(text) <= 150:
+                parts.append(f"## {text}")
+            continue
+        if len(text) < 40 or _DIRECT_BOILERPLATE_RE.search(text):
+            continue
+        parts.append(text)
+
+    content = "\n\n".join(parts).strip()
+    if len(content) < 100:
+        print(f"      ↳ 直接抓取內文過短（{len(content)} 字）")
+        return ""
+    return content
+
+
+def _fetch_jina(url: str) -> str:
+    """
+    用 Jina AI Reader 抓取內文。逾時、429、5xx 等暫時性錯誤重試一次。
+    失敗（含 403 封鎖）回傳空字串，並印出原因（Actions 日誌看得到）。
+    """
+    jina_url = f"{JINA_BASE_URL}{url}"
+    for attempt in (1, 2):
+        try:
+            resp = requests.get(jina_url, headers=JINA_HEADERS, timeout=20)
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt == 1:
+                print(f"      ↳ Jina HTTP {resp.status_code}，{JINA_RETRY_DELAY_SECONDS} 秒後重試")
+                time.sleep(JINA_RETRY_DELAY_SECONDS)
+                continue
+            if resp.status_code >= 400:
+                print(f"      ↳ Jina HTTP {resp.status_code}：{resp.text[:120].strip()}")
+                return ""
+            content = _clean_jina_content(resp.text.strip())
+            if len(content) < 100:
+                print(f"      ↳ Jina 內文過短（{len(content)} 字），可能是付費牆")
+                return ""
+            return content
+        except requests.exceptions.Timeout:
+            if attempt == 1:
+                print(f"      ↳ Jina 逾時，{JINA_RETRY_DELAY_SECONDS} 秒後重試")
+                time.sleep(JINA_RETRY_DELAY_SECONDS)
+                continue
+            print("      ↳ Jina 重試後仍逾時")
+            return ""
+        except Exception as e:
+            print(f"      ↳ Jina 抓取失敗：{type(e).__name__} {str(e)[:120]}")
+            return ""
+        finally:
+            # 不管成功失敗，都等一下再繼續（避免觸發 rate limit）
+            time.sleep(JINA_DELAY_SECONDS)
+    return ""
+
+
 def fetch_full_content(url: str) -> str:
     """
-    用 Jina AI Reader 抓取單篇文章的完整內文
+    抓取單篇文章的完整內文
 
-    Args:
-        url: 文章原始連結
+    順序：
+      1. SEC EDGAR → 專屬抓取函式
+      2. DIRECT_FETCH_DOMAINS（Tom's Hardware）→ 直接抓網頁
+      3. 其他 → Jina；Jina 失敗就改直接抓網頁
+      4. DIGITIMES 另外清理導覽列，付費牆文章只留導言並標記
 
     Returns:
-        乾淨的 Markdown 純文字，失敗時回傳空字串
+        乾淨的純文字（最多 MAX_CONTENT_LENGTH 字），失敗時回傳空字串
     """
-    # SEC EDGAR 文件改用專屬抓取函式，不走 Jina
     if "sec.gov" in url:
         return _fetch_sec_content(url)
 
-    jina_url = f"{JINA_BASE_URL}{url}"
+    if any(domain in url for domain in DIRECT_FETCH_DOMAINS):
+        content = _fetch_direct(url)
+        time.sleep(1)   # 對原網站客氣一點
+    else:
+        content = _fetch_jina(url)
+        if not content:
+            print("      ↳ 改用直接抓取原網頁")
+            content = _fetch_direct(url)
 
-    try:
-        resp = requests.get(jina_url, headers=JINA_HEADERS, timeout=20)
-        resp.raise_for_status()
+    if content and "digitimes.com" in url:
+        content = _extract_digitimes(content)
 
-        content = _clean_jina_content(resp.text.strip())
-
-        # 如果內容太短，可能是被擋了（登入頁、錯誤頁）
-        if len(content) < 100:
-            logger.warning(f"內文過短，可能是付費牆：{url}")
-            return ""
-
-        # 截斷到最大長度，避免超出 Groq context window
-        return content[:MAX_CONTENT_LENGTH]
-
-    except requests.exceptions.Timeout:
-        logger.warning(f"Jina 抓取逾時：{url}")
-        return ""
-    except Exception as e:
-        logger.error(f"Jina 抓取失敗：{e} | URL: {url}")
-        return ""
-    finally:
-        # 不管成功失敗，都等一下再繼續
-        time.sleep(JINA_DELAY_SECONDS)
+    return content[:MAX_CONTENT_LENGTH] if content else ""
 
 
 def batch_fetch(articles: list[dict]) -> list[dict]:
