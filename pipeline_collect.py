@@ -14,6 +14,7 @@ import logging
 import os
 from collections import Counter
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from database import (
     init_db, save_article, article_exists, get_urls_by_source,
     save_tw_revenue, get_recent_titles, update_content_completeness,
@@ -44,6 +45,29 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s"
 )
+
+# 發布超過幾天的文章視為舊文，不收進資料庫
+MAX_ARTICLE_AGE_DAYS = 14
+
+
+def _is_stale(published: str, now: datetime | None = None) -> bool:
+    """
+    published 是 RSS 原始字串（如 'Mon, 23 Nov 2026 04:08:29 GMT'）或 ISO 日期
+    （如 TrendForce 的 '2026-11-27'）。解析不出來就當作不舊（寧可多收）。
+    """
+    if not published:
+        return False
+    try:
+        dt = parsedate_to_datetime(published)
+    except (TypeError, ValueError, IndexError):
+        try:
+            dt = datetime.fromisoformat(published[:10])
+        except ValueError:
+            return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    return (now - dt).days > MAX_ARTICLE_AGE_DAYS
 
 
 def _new_run_row(run_at: str, source_type: str) -> dict:
@@ -129,6 +153,15 @@ def _collect(run_at: str, run_rows: dict):
 
             row["after_url_dedup"] = len(new_articles)
             row["inserted"] = 0
+
+            # 太舊的文章不收（發布超過 MAX_ARTICLE_AGE_DAYS 天）：
+            # 每來源上限從 10 提高到 50 後，feed 裡以前沒收到的舊文章會一次湧進來，
+            # 被當成「本週新文章」放進週報。SEC／月營收不套用。
+            if not skip_ai and source_type != "sec_edgar":
+                before_age = len(new_articles)
+                new_articles = [a for a in new_articles if not _is_stale(a.get("published", ""))]
+                if len(new_articles) < before_age:
+                    print(f"   跳過發布超過 {MAX_ARTICLE_AGE_DAYS} 天的舊文章 {before_age - len(new_articles)} 篇")
             # 月營收不走標題去重，after_title_dedup 留 NULL 表示不適用
             if not skip_ai:
                 row["after_title_dedup"] = 0

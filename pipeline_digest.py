@@ -14,18 +14,26 @@ import argparse
 import smtplib
 import logging
 import os
+import re
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
+from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
-from database import get_recent_articles
+from database import get_recent_articles, get_source_health
 from config import (
     EMAIL_SENDER, EMAIL_PASSWORD,
     EMAIL_RECEIVERS, SMTP_HOST, SMTP_PORT,
     DIGEST_DAYS, SOURCE_META, SOURCE_ORDER,
     EVIDENCE_FULL_TEXT_THRESHOLD, EVIDENCE_SUMMARY_THRESHOLD, EVIDENCE_FULL_TEXT_CHARS,
 )
+
+# 來源健康檢查門檻
+STALE_FEED_DAYS = 14          # feed 最新一篇超過幾天沒更新，視為可能停更
+NO_CONTENT_RATIO = 0.7        # 完全抓不到內文的比例高於此值（且至少 5 篇）就標示
+# 這些來源不走全文抓取或本來就只有標題/摘要，不檢查內文比例
+FULLTEXT_CHECK_EXEMPT = {"sec_edgar", "tw_revenue", "semianalysis"}
 
 # 台灣無日光節約時間，用固定 offset 即可（避免 zoneinfo 在 Windows 需額外裝 tzdata）
 TPE = timezone(timedelta(hours=8))
@@ -44,6 +52,47 @@ def _rule_score(article: dict) -> int:
     """rule_score 可能為 None（尚未跑過規則式評分的舊資料），視為 0（併入低訊號層）"""
     score = article.get("rule_score")
     return score if score is not None else 0
+
+
+# 網址裡的日期：/2026/11/20/（TrendForce 等）與 DIGITIMES 的 a20261120XX
+_URL_DATE_RES = [
+    re.compile(r"/(20\d{2})[/-](\d{2})[/-](\d{2})(?:/|-|$)"),
+    re.compile(r"/a(20\d{2})(\d{2})(\d{2})[A-Z]{2}\d+"),
+]
+
+
+def _url_date(url: str) -> str:
+    for rx in _URL_DATE_RES:
+        m = rx.search(url or "")
+        if m:
+            y, mo, d = m.groups()
+            if 1 <= int(mo) <= 12 and 1 <= int(d) <= 31:
+                return f"{y}-{mo}-{d}"
+    return ""
+
+
+def _fmt_date(article: dict) -> str:
+    """
+    週報裡每篇的日期：統一成 YYYY-MM-DD（台灣日期）。
+    RSS 原始字串（'Mon, 23 Nov 2026 04:08:29 GMT'）轉成台灣日期；已是 ISO 的取前 10 碼；
+    解析不了就原樣印出。網址含日期且不同時，另標「網址日期」
+    （DIGITIMES RSS 的日期常比網址日期晚 1–2 天）。
+    """
+    raw = (article.get("published") or "").strip()
+    shown = raw
+    if raw:
+        try:
+            dt = parsedate_to_datetime(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            shown = dt.astimezone(TPE).strftime("%Y-%m-%d")
+        except (TypeError, ValueError, IndexError):
+            if re.match(r"^\d{4}-\d{2}-\d{2}", raw):
+                shown = raw[:10]
+    u = _url_date(article.get("url", ""))
+    if u and u != shown:
+        shown = f"{shown}（網址日期 {u}）" if shown else f"網址日期 {u}"
+    return shown
 
 
 def _truncate(text: str, n: int) -> str:
@@ -114,6 +163,51 @@ def send_email(md_path: str, stats: dict):
     logging.info(f"evidence pack 寄出成功，共 {total} 篇")
 
 
+def _render_source_health(health: list[dict] | None, period_end_utc: str | None) -> list[str]:
+    """
+    「來源健康」區塊：每個來源一行，有異常的標 ⚠️ 並寫原因。
+    資料來自 collect_runs（逐來源抓取統計）與本期文章的 content_completeness。
+    """
+    lines = ["### 來源健康（本期每日收集統計）", ""]
+    if not health:
+        lines += ["（無 collect_runs 資料）", ""]
+        return lines
+
+    period_end = None
+    if period_end_utc:
+        period_end = datetime.strptime(period_end_utc, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+
+    order = {src: i for i, src in enumerate(SOURCE_ORDER)}
+    for h in sorted(health, key=lambda h: order.get(h["source_type"], 99)):
+        src = h["source_type"]
+        label = SOURCE_META.get(src, {}).get("label", src)
+        problems = []
+        if h.get("error_runs"):
+            err = (h.get("last_error") or "").replace("\n", " ")[:80]
+            problems.append(f"抓取失敗 {h['error_runs']}/{h['runs']} 次（{err}）")
+        newest = h.get("newest_published")
+        if newest and period_end:
+            try:
+                newest_dt = datetime.strptime(newest[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                age = (period_end - newest_dt).days
+                if age > STALE_FEED_DAYS:
+                    problems.append(f"feed 最新一篇是 {newest[:10]}（{age} 天前），可能已停更")
+            except ValueError:
+                pass
+        total, none = h.get("total_articles") or 0, h.get("headline_only") or 0
+        if src not in FULLTEXT_CHECK_EXEMPT and total >= 5 and none / total > NO_CONTENT_RATIO:
+            problems.append(f"抓不到內文 {none}/{total} 篇（{none / total:.0%}）")
+        # SEC 申報與月營收本來就不是每週都有，不檢查「新增 0 篇」
+        if src not in ("sec_edgar", "tw_revenue") and h.get("runs", 0) >= 5 and not h.get("inserted"):
+            problems.append("本期新增 0 篇")
+
+        mark = "⚠️" if problems else "✅"
+        detail = "；".join(problems) if problems else f"新增 {h.get('inserted', 0)} 篇"
+        lines.append(f"- {mark} {label}（{src}）：{detail}")
+    lines.append("")
+    return lines
+
+
 def render_evidence_pack(articles: list[dict], stats: dict) -> str:
     """
     把文章清單整理成給人 / 給下游 LLM 讀的 evidence pack markdown。
@@ -145,16 +239,17 @@ def render_evidence_pack(articles: list[dict], stats: dict) -> str:
     lines.append("")
 
     # ── SEC Filings ─────────────────────────────────────────
-    lines.append("## SEC Filings")
+    # 只收觀察名單的財報類 8-K／10-Q（config.SEC_FILING_TYPES），不是全部申報
+    lines.append("## SEC Filings（僅觀察名單財報類 8-K／10-Q；人事、6-K 等完整申報見 Signal-Filings）")
     lines.append("")
     if sec_articles:
         for a in sorted(sec_articles, key=lambda a: (a.get("ticker") or "", a.get("published") or "")):
             lines.append(
                 f"- **{a.get('ticker', '')}** {a.get('filing_type', '')} · "
-                f"{a.get('published', '')} · [原文]({a.get('url', '')})"
+                f"{_fmt_date(a)} · [原文]({a.get('url', '')})"
             )
     else:
-        lines.append("（本期無資料）")
+        lines.append("（本期無資料：觀察名單本期無財報類 8-K／10-Q，不代表沒有其他申報）")
     lines.append("")
 
     # ── 情報（依 rule_score 降序，分三層）─────────────────────
@@ -169,7 +264,7 @@ def render_evidence_pack(articles: list[dict], stats: dict) -> str:
         for a in high:
             label = SOURCE_META.get(a.get("source_type"), {}).get("label", a.get("source_type", ""))
             lines.append(f"#### [{_rule_score(a)}] {a.get('title', '')}")
-            lines.append(f"{a.get('published', '')} · {label} · [原文]({a.get('url', '')})")
+            lines.append(f"{_fmt_date(a)} · {label} · [原文]({a.get('url', '')})")
             lines.append("")
             full_content = a.get("full_content") or ""
             if full_content:
@@ -192,7 +287,7 @@ def render_evidence_pack(articles: list[dict], stats: dict) -> str:
             summary = _truncate(a.get("summary") or "", 300)
             lines.append(
                 f"- **[{_rule_score(a)}] {a.get('title', '')}** · {label} · "
-                f"{a.get('published', '')} · [原文]({a.get('url', '')})"
+                f"{_fmt_date(a)} · [原文]({a.get('url', '')})"
             )
             if summary:
                 lines.append(f"  {summary}")
@@ -213,6 +308,8 @@ def render_evidence_pack(articles: list[dict], stats: dict) -> str:
     # ── 統計 ────────────────────────────────────────────────
     lines.append("## 統計")
     lines.append("")
+
+    lines.extend(_render_source_health(stats.get("source_health"), stats.get("period_end_utc")))
 
     lines.append("### 各 source_type 篇數")
     src_counts = defaultdict(int)
@@ -260,6 +357,12 @@ def _period_bounds(ref_date: str | None = None) -> tuple[datetime, datetime]:
         ref = datetime.strptime(ref_date, "%Y-%m-%d").replace(tzinfo=TPE)
     else:
         ref = datetime.now(TPE)
+        # 台灣週日執行時，產「即將結束的這一週」（期末 = 明天週一 00:00）。
+        # digest.yml 會在週日的每日收集完成後立刻觸發本程式；週日收集之後到
+        # 週一 00:00 之間不會再有新文章入庫，所以內容與週一凌晨跑完全相同，
+        # 但不必等 GitHub 延遲 3–6 小時的週一 cron。
+        if ref.weekday() == 6:
+            ref += timedelta(days=1)
     midnight = ref.replace(hour=0, minute=0, second=0, microsecond=0)
     period_end = midnight - timedelta(days=midnight.weekday())
     period_start = period_end - timedelta(days=DIGEST_DAYS)
@@ -312,6 +415,8 @@ def run(dry_run: bool = False, ref_date: str | None = None):
         "mid_count": len(mid),
         "low_count": len(low),
         "src_counts": ordered_src_counts,
+        "source_health": get_source_health(since_utc, until_utc),
+        "period_end_utc": until_utc,
     }
 
     md = render_evidence_pack(articles, stats)
@@ -337,5 +442,10 @@ if __name__ == "__main__":
     parser.add_argument("--dry-run", action="store_true", help="只產生 markdown 預覽，不寄信、不寫 DB")
     parser.add_argument("--date", metavar="YYYY-MM-DD",
                         help="參考日期（台灣），往回對齊到該週週一作為期末；預設為台灣今天")
+    parser.add_argument("--print-period-end", action="store_true",
+                        help="只印出本期期末日期（即週報檔名 digests/<日期>.md），不產生週報；供 digest.yml 判斷是否已產生")
     args = parser.parse_args()
-    run(dry_run=args.dry_run, ref_date=args.date)
+    if args.print_period_end:
+        print(_period_bounds(args.date)[1].strftime("%Y-%m-%d"))
+    else:
+        run(dry_run=args.dry_run, ref_date=args.date)

@@ -124,8 +124,12 @@ SEC_USER_AGENT   = os.environ.get("SEC_USER_AGENT", "IndustryRadar jason071491@g
 # "IndustryRadar your@email.com"
 
 # ── 週報設定 ──────────────────────────────────────────────────
-# 每個來源最多抓幾篇文章（避免 Email 過長）
-MAX_ARTICLES_PER_SOURCE = 10
+# 每個 RSS 來源每次最多收幾篇（關鍵字過濾後才套用上限）
+# 原本是 10（當年為了避免 Email 過長，現在週報是附件，這個理由已不存在）。
+# 2026-11 的 collect_runs 顯示 DIGITIMES 每天過濾後有 27–69 篇、Tom's 13–38 篇，
+# 上限 10 讓大部分文章永遠漏收（每天只跑一次、只拿當下最新的 10 篇）。
+# 提高到 50；重複文章由網址去重與標題去重擋掉。
+MAX_ARTICLES_PER_SOURCE = 50
 
 # 撈幾天內的文章生成週報
 DIGEST_DAYS = 7
