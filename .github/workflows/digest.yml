@@ -1,15 +1,32 @@
 name: 📧 每週產業週報
 
+# 觸發方式（2026-11-30 起）：
+#   1. 主要：每日情報收集（collect.yml）成功完成後自動接著跑。
+#      週報只在「本期週報檔還不存在」時才產生，所以一週只會真正產一次——
+#      台灣週日那次收集完成後產生本週週報（pipeline_digest.py 在週日會把期末設為隔天週一）。
+#      原因：GitHub 排程常延遲 3–6 小時（11/30 那期 06:42 才推上），趕不上下游週一 05:00 的讀取。
+#   2. 備援：原本的週一 00:17（台灣）cron。週報已產生就跳過。
+#   3. 手動：workflow_dispatch，一律重新產生並寄信。
 on:
+  workflow_run:
+    workflows: ["📡 每日情報收集"]
+    types: [completed]
   schedule:
-    - cron: '17 16 * * 0'  # UTC 週日 16:17 = 台灣週一 00:17
+    - cron: '17 16 * * 0'  # UTC 週日 16:17 = 台灣週一 00:17（備援）
   workflow_dispatch:        # 手動觸發，方便測試
 
 permissions:
   contents: write           # 需要寫入權限，把週報 commit 回 repo
 
+# 同一時間只跑一個週報，避免 workflow_run 與備援 cron 同時產生兩份
+concurrency:
+  group: weekly-digest
+  cancel-in-progress: false
+
 jobs:
   digest:
+    # 每日收集失敗時不接著產週報（交給備援 cron）
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
 
     env:
@@ -22,6 +39,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          # workflow_run 時取 dev 最新版（含剛 commit 的資料庫）
+          ref: ${{ github.event_name == 'workflow_run' && 'dev' || github.ref }}
 
       - name: 設定 Python 環境
         uses: actions/setup-python@v5
@@ -35,15 +54,29 @@ jobs:
       - name: 建立必要資料夾
         run: mkdir -p data logs digests
 
+      - name: 判斷本期週報是否已產生
+        id: check
+        run: |
+          END=$(python pipeline_digest.py --print-period-end)
+          echo "本期週報檔：digests/$END.md"
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && [ -f "digests/$END.md" ]; then
+            echo "已存在，跳過"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: 生成並寄出週報
+        if: steps.check.outputs.skip == 'false'
         run: python pipeline_digest.py
 
       - name: 儲存 evidence pack 回 GitHub
+        if: steps.check.outputs.skip == 'false'
         run: |
           git config user.name "IndustryRadar Bot"
           git config user.email "action@github.com"
           git add -f digests/
-          git diff --staged --quiet || git commit -m "📡 Evidence Pack $(TZ=Asia/Taipei date '+%Y-%m-%d')"
+          git diff --staged --quiet || git commit -m "📡 Evidence Pack $(python pipeline_digest.py --print-period-end)"
           git pull --rebase
           git push
 

@@ -98,3 +98,36 @@ def test_source_health_flags_stale_errors_and_no_content():
 def test_source_health_empty():
     out = pipeline_digest._render_source_health([], None)
     assert "無 collect_runs 資料" in "\n".join(out)
+
+
+# ── 週報期間：台灣週日執行時，期末是隔天週一 ───────────────────
+class _FakeDatetime(pipeline_digest.datetime):
+    fixed = None
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.fixed.astimezone(tz) if tz else cls.fixed
+
+
+def _bounds_at(monkeypatch, y, m, d, hh):
+    _FakeDatetime.fixed = pipeline_digest.datetime(y, m, d, hh, 0, tzinfo=pipeline_digest.TPE)
+    monkeypatch.setattr(pipeline_digest, "datetime", _FakeDatetime)
+    start, end = pipeline_digest._period_bounds()
+    return start.strftime("%Y-%m-%d %H:%M"), end.strftime("%Y-%m-%d %H:%M")
+
+
+def test_period_bounds_sunday_targets_coming_monday(monkeypatch):
+    # 2026-11-29 是週日：產 11/23（一）～11/30（一）這一週
+    assert _bounds_at(monkeypatch, 2026, 11, 29, 14) == ("2026-11-23 00:00", "2026-11-30 00:00")
+
+
+def test_period_bounds_monday_and_midweek_unchanged(monkeypatch):
+    # 週一凌晨（原本的 cron 時間）與週三：期末都是本週一，與舊行為相同
+    assert _bounds_at(monkeypatch, 2026, 11, 30, 0) == ("2026-11-23 00:00", "2026-11-30 00:00")
+    assert _bounds_at(monkeypatch, 2026, 12, 2, 9) == ("2026-11-23 00:00", "2026-11-30 00:00")
+
+
+def test_period_bounds_explicit_date_unchanged():
+    # --date 指定週日：仍照舊往回對齊到該週週一（不套用週日規則）
+    start, end = pipeline_digest._period_bounds("2026-11-29")
+    assert end.strftime("%Y-%m-%d") == "2026-11-23"

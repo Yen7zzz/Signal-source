@@ -206,7 +206,7 @@ def render_evidence_pack(articles: list[dict], stats: dict) -> str:
                 f"{a.get('published', '')} · [原文]({a.get('url', '')})"
             )
     else:
-        lines.append("（本期無財報類 8-K／10-Q；不代表觀察名單公司沒有其他申報）")
+        lines.append("（本期無資料：觀察名單本期無財報類 8-K／10-Q，不代表沒有其他申報）")
     lines.append("")
 
     # ── 情報（依 rule_score 降序，分三層）─────────────────────
@@ -314,6 +314,12 @@ def _period_bounds(ref_date: str | None = None) -> tuple[datetime, datetime]:
         ref = datetime.strptime(ref_date, "%Y-%m-%d").replace(tzinfo=TPE)
     else:
         ref = datetime.now(TPE)
+        # 台灣週日執行時，產「即將結束的這一週」（期末 = 明天週一 00:00）。
+        # digest.yml 會在週日的每日收集完成後立刻觸發本程式；週日收集之後到
+        # 週一 00:00 之間不會再有新文章入庫，所以內容與週一凌晨跑完全相同，
+        # 但不必等 GitHub 延遲 3–6 小時的週一 cron。
+        if ref.weekday() == 6:
+            ref += timedelta(days=1)
     midnight = ref.replace(hour=0, minute=0, second=0, microsecond=0)
     period_end = midnight - timedelta(days=midnight.weekday())
     period_start = period_end - timedelta(days=DIGEST_DAYS)
@@ -393,5 +399,10 @@ if __name__ == "__main__":
     parser.add_argument("--dry-run", action="store_true", help="只產生 markdown 預覽，不寄信、不寫 DB")
     parser.add_argument("--date", metavar="YYYY-MM-DD",
                         help="參考日期（台灣），往回對齊到該週週一作為期末；預設為台灣今天")
+    parser.add_argument("--print-period-end", action="store_true",
+                        help="只印出本期期末日期（即週報檔名 digests/<日期>.md），不產生週報；供 digest.yml 判斷是否已產生")
     args = parser.parse_args()
-    run(dry_run=args.dry_run, ref_date=args.date)
+    if args.print_period_end:
+        print(_period_bounds(args.date)[1].strftime("%Y-%m-%d"))
+    else:
+        run(dry_run=args.dry_run, ref_date=args.date)
