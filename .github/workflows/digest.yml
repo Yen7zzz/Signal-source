@@ -82,4 +82,4 @@ jobs:
 
       - name: 失敗時寄告警信
         if: failure()
-        run: python ci_notify.py failure "每週產業週報"
+        run: python3 ci_notify.py failure "每週產業週報"

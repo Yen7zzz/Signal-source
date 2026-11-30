@@ -58,4 +58,4 @@ jobs:
           EMAIL_SENDER:    ${{ secrets.EMAIL_SENDER }}
           EMAIL_PASSWORD:  ${{ secrets.EMAIL_PASSWORD }}
           EMAIL_RECEIVERS: ${{ secrets.EMAIL_RECEIVERS }}
-        run: python ci_notify.py failure "每日情報收集"
+        run: python3 ci_notify.py failure "每日情報收集"
