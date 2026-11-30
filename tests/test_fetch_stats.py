@@ -10,6 +10,14 @@ import pipeline_collect
 import scraper
 from config import TRENDFORCE_NEWS_URL
 
+
+@pytest.fixture(autouse=True)
+def _cap_10(monkeypatch):
+    # 這個檔的假資料是照「每來源上限 10 篇」設計的；正式設定已改成 50，
+    # 這裡固定成 10，讓測試繼續驗證「上限截斷」本身的邏輯。
+    monkeypatch.setattr(scraper, "MAX_ARTICLES_PER_SOURCE", 10)
+
+
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "trendforce")
 PAGE_2_URL = "https://www.trendforce.com/news/page/2/"
 NEWEST = datetime(2026, 10, 12, 3, 0, tzinfo=timezone.utc)

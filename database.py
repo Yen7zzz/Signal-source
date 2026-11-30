@@ -161,6 +161,62 @@ def save_collect_runs(rows: list[dict]) -> bool:
             conn.close()
 
 
+def get_source_health(since_utc: str, until_utc: str) -> list[dict]:
+    """
+    彙總窗口內每個來源的 collect_runs，供週報「來源健康」區塊使用。
+    窗口與 get_recent_articles 相同：since_utc（含）～ until_utc（不含），比對 run_at。
+
+    Returns:
+        [{source_type, runs, error_runs, last_error, inserted, newest_published,
+          headline_only, total_articles}, ...]
+        newest_published：窗口內各次 run 看到的 feed 最新一篇發布時間（UTC）
+        headline_only / total_articles：窗口內新增（非 junk）文章中完全沒抓到內文的篇數／總篇數
+    """
+    conn = None
+    try:
+        conn = get_connection()
+        conn.row_factory = sqlite3.Row
+        runs = conn.execute(
+            """
+            SELECT source_type,
+                   COUNT(*)                                         AS runs,
+                   SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_runs,
+                   MAX(CASE WHEN status = 'error' THEN error_msg END) AS last_error,
+                   COALESCE(SUM(inserted), 0)                       AS inserted,
+                   MAX(feed_newest_published)                       AS newest_published
+            FROM collect_runs
+            WHERE run_at >= ? AND run_at < ?
+            GROUP BY source_type
+            """,
+            (since_utc, until_utc),
+        ).fetchall()
+        completeness = {
+            r["source_type"]: (r["headline_only"], r["total_articles"])
+            for r in conn.execute(
+                """
+                SELECT source_type,
+                       SUM(CASE WHEN COALESCE(content_completeness, 'headline_only') = 'headline_only' THEN 1 ELSE 0 END) AS headline_only,
+                       COUNT(*) AS total_articles
+                FROM articles
+                WHERE created_at >= ? AND created_at < ? AND COALESCE(is_junk, 0) = 0
+                GROUP BY source_type
+                """,
+                (since_utc, until_utc),
+            ).fetchall()
+        }
+        result = []
+        for r in runs:
+            headline_only, total = completeness.get(r["source_type"], (0, 0))
+            result.append({**dict(r), "headline_only": headline_only or 0, "total_articles": total or 0})
+        return result
+    except Exception as e:
+        logger.error(f"讀取來源健康統計失敗：{e}")
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def article_exists(url: str) -> bool:
     """去重檢查：URL 已存在則回傳 True"""
     conn = get_connection()

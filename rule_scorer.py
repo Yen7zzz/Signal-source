@@ -4,6 +4,7 @@ score_by_rules(title, source_type) -> int (1-10)
 is_junk(title, source_type) -> bool
 """
 
+import re
 SOURCE_BASE = {
     'sec_edgar': 7,
     'semianalysis': 7,
@@ -28,6 +29,20 @@ POSITIVE_KEYWORDS = [
     'applied materials', 'lam research', 'rapidus', 'tokyo electron',
     '10-q', '8-k', 'earnings', 'guidance',
 ]
+
+# 2026-11-30 新增：價格／供需／景氣循環／政策／公司治理類詞。
+# 原本的 POSITIVE_KEYWORDS 偏製程技術詞，導致「記憶體過剩警告」「現貨價」
+# 「TrendForce 預測 2027 停漲」這類市場訊號長期落在中低層。
+# 這組用「整個單字」比對（\b...\b），避免 'ban' 命中 'bank'、'ceo' 命中別的字。
+# 命中數與 POSITIVE_KEYWORDS 合併計算，一樣受 POS_CAP 上限限制。
+POSITIVE_WORD_KEYWORDS = [
+    'memory', 'glut', 'oversupply', 'undersupply', 'inventory',
+    'price', 'prices', 'pricing', 'contract price', 'contract prices',
+    'spot price', 'spot prices', 'stabilize', 'stabilise', 'downturn', 'boom',
+    'export control', 'export controls', 'sanction', 'sanctions',
+    'tariff', 'tariffs', 'ceo', 'trendforce', 'nvidia',
+]
+_POSITIVE_WORD_RES = [re.compile(r'\b' + re.escape(kw) + r'\b') for kw in POSITIVE_WORD_KEYWORDS]
 
 NEGATIVE_KEYWORDS = [
     'review', 'benchmark', 'hands-on', 'roundup', 'tested', 'best',
@@ -63,6 +78,7 @@ def score_by_rules(title: str, source_type: str) -> int:
     base = SOURCE_BASE.get(source_type, DEFAULT_SOURCE_BASE)
 
     pos_hits = sum(1 for kw in POSITIVE_KEYWORDS if kw in lower)
+    pos_hits += sum(1 for rx in _POSITIVE_WORD_RES if rx.search(lower))
     neg_hits = sum(1 for kw in NEGATIVE_KEYWORDS if kw in lower)
 
     pos_score = min(pos_hits, POS_CAP)

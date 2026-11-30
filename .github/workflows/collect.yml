@@ -36,6 +36,13 @@ jobs:
       - name: 執行每日情報收集
         run: python pipeline_collect.py
 
+      - name: 檢查來源異常（有異常就寄告警信）
+        env:
+          EMAIL_SENDER:    ${{ secrets.EMAIL_SENDER }}
+          EMAIL_PASSWORD:  ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_RECEIVERS: ${{ secrets.EMAIL_RECEIVERS }}
+        run: python ci_notify.py check-daily
+
       - name: 儲存資料庫回 GitHub
         run: |
           git config user.name "IndustryRadar Bot"
@@ -44,3 +51,11 @@ jobs:
           git diff --staged --quiet || git commit -m "📡 每日情報更新 $(date '+%Y-%m-%d')"
           git pull --rebase
           git push
+
+      - name: 失敗時寄告警信
+        if: failure()
+        env:
+          EMAIL_SENDER:    ${{ secrets.EMAIL_SENDER }}
+          EMAIL_PASSWORD:  ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_RECEIVERS: ${{ secrets.EMAIL_RECEIVERS }}
+        run: python ci_notify.py failure "每日情報收集"

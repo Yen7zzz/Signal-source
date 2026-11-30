@@ -19,13 +19,19 @@ from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
-from database import get_recent_articles
+from database import get_recent_articles, get_source_health
 from config import (
     EMAIL_SENDER, EMAIL_PASSWORD,
     EMAIL_RECEIVERS, SMTP_HOST, SMTP_PORT,
     DIGEST_DAYS, SOURCE_META, SOURCE_ORDER,
     EVIDENCE_FULL_TEXT_THRESHOLD, EVIDENCE_SUMMARY_THRESHOLD, EVIDENCE_FULL_TEXT_CHARS,
 )
+
+# 來源健康檢查門檻
+STALE_FEED_DAYS = 14          # feed 最新一篇超過幾天沒更新，視為可能停更
+NO_CONTENT_RATIO = 0.7        # 完全抓不到內文的比例高於此值（且至少 5 篇）就標示
+# 這些來源不走全文抓取或本來就只有標題/摘要，不檢查內文比例
+FULLTEXT_CHECK_EXEMPT = {"sec_edgar", "tw_revenue", "semianalysis"}
 
 # 台灣無日光節約時間，用固定 offset 即可（避免 zoneinfo 在 Windows 需額外裝 tzdata）
 TPE = timezone(timedelta(hours=8))
@@ -114,6 +120,51 @@ def send_email(md_path: str, stats: dict):
     logging.info(f"evidence pack 寄出成功，共 {total} 篇")
 
 
+def _render_source_health(health: list[dict] | None, period_end_utc: str | None) -> list[str]:
+    """
+    「來源健康」區塊：每個來源一行，有異常的標 ⚠️ 並寫原因。
+    資料來自 collect_runs（逐來源抓取統計）與本期文章的 content_completeness。
+    """
+    lines = ["### 來源健康（本期每日收集統計）", ""]
+    if not health:
+        lines += ["（無 collect_runs 資料）", ""]
+        return lines
+
+    period_end = None
+    if period_end_utc:
+        period_end = datetime.strptime(period_end_utc, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+
+    order = {src: i for i, src in enumerate(SOURCE_ORDER)}
+    for h in sorted(health, key=lambda h: order.get(h["source_type"], 99)):
+        src = h["source_type"]
+        label = SOURCE_META.get(src, {}).get("label", src)
+        problems = []
+        if h.get("error_runs"):
+            err = (h.get("last_error") or "").replace("\n", " ")[:80]
+            problems.append(f"抓取失敗 {h['error_runs']}/{h['runs']} 次（{err}）")
+        newest = h.get("newest_published")
+        if newest and period_end:
+            try:
+                newest_dt = datetime.strptime(newest[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                age = (period_end - newest_dt).days
+                if age > STALE_FEED_DAYS:
+                    problems.append(f"feed 最新一篇是 {newest[:10]}（{age} 天前），可能已停更")
+            except ValueError:
+                pass
+        total, none = h.get("total_articles") or 0, h.get("headline_only") or 0
+        if src not in FULLTEXT_CHECK_EXEMPT and total >= 5 and none / total > NO_CONTENT_RATIO:
+            problems.append(f"抓不到內文 {none}/{total} 篇（{none / total:.0%}）")
+        # SEC 申報與月營收本來就不是每週都有，不檢查「新增 0 篇」
+        if src not in ("sec_edgar", "tw_revenue") and h.get("runs", 0) >= 5 and not h.get("inserted"):
+            problems.append("本期新增 0 篇")
+
+        mark = "⚠️" if problems else "✅"
+        detail = "；".join(problems) if problems else f"新增 {h.get('inserted', 0)} 篇"
+        lines.append(f"- {mark} {label}（{src}）：{detail}")
+    lines.append("")
+    return lines
+
+
 def render_evidence_pack(articles: list[dict], stats: dict) -> str:
     """
     把文章清單整理成給人 / 給下游 LLM 讀的 evidence pack markdown。
@@ -145,7 +196,8 @@ def render_evidence_pack(articles: list[dict], stats: dict) -> str:
     lines.append("")
 
     # ── SEC Filings ─────────────────────────────────────────
-    lines.append("## SEC Filings")
+    # 只收觀察名單的財報類 8-K／10-Q（config.SEC_FILING_TYPES），不是全部申報
+    lines.append("## SEC Filings（僅觀察名單財報類 8-K／10-Q；人事、6-K 等完整申報見 Signal-Filings）")
     lines.append("")
     if sec_articles:
         for a in sorted(sec_articles, key=lambda a: (a.get("ticker") or "", a.get("published") or "")):
@@ -154,7 +206,7 @@ def render_evidence_pack(articles: list[dict], stats: dict) -> str:
                 f"{a.get('published', '')} · [原文]({a.get('url', '')})"
             )
     else:
-        lines.append("（本期無資料）")
+        lines.append("（本期無財報類 8-K／10-Q；不代表觀察名單公司沒有其他申報）")
     lines.append("")
 
     # ── 情報（依 rule_score 降序，分三層）─────────────────────
@@ -213,6 +265,8 @@ def render_evidence_pack(articles: list[dict], stats: dict) -> str:
     # ── 統計 ────────────────────────────────────────────────
     lines.append("## 統計")
     lines.append("")
+
+    lines.extend(_render_source_health(stats.get("source_health"), stats.get("period_end_utc")))
 
     lines.append("### 各 source_type 篇數")
     src_counts = defaultdict(int)
@@ -312,6 +366,8 @@ def run(dry_run: bool = False, ref_date: str | None = None):
         "mid_count": len(mid),
         "low_count": len(low),
         "src_counts": ordered_src_counts,
+        "source_health": get_source_health(since_utc, until_utc),
+        "period_end_utc": until_utc,
     }
 
     md = render_evidence_pack(articles, stats)

@@ -46,3 +46,7 @@ jobs:
           git diff --staged --quiet || git commit -m "📡 Evidence Pack $(TZ=Asia/Taipei date '+%Y-%m-%d')"
           git pull --rebase
           git push
+
+      - name: 失敗時寄告警信
+        if: failure()
+        run: python ci_notify.py failure "每週產業週報"

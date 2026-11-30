@@ -229,6 +229,20 @@ def _trendforce_date_to_utc(date_str: str) -> str:
     return _to_utc_str(datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=tpe))
 
 
+def _get_with_retry(url: str, timeout: int = 15, retry_delay: int = 5):
+    """
+    requests.get，遇到逾時或連線錯誤時等 retry_delay 秒再試一次。
+    （2026-11-26 TrendForce 列表頁 ReadTimeout，整天 0 篇；多半是暫時性的）
+    第二次仍失敗就把例外往外丟，由呼叫端照原本方式記錄錯誤。
+    """
+    try:
+        return requests.get(url, headers=HEADERS, timeout=timeout)
+    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+        print(f"   ↳ {type(e).__name__}，{retry_delay} 秒後重試：{url}")
+        time.sleep(retry_delay)
+        return requests.get(url, headers=HEADERS, timeout=timeout)
+
+
 def fetch_trendforce(known_urls: set[str] | None = None, stats: dict | None = None) -> list[dict]:
     """
     爬取 TrendForce 公開新聞第 1、2 頁，進入文章抓摘要
@@ -246,7 +260,7 @@ def fetch_trendforce(known_urls: set[str] | None = None, stats: dict | None = No
     _fill_stats(stats, passed_filter=None, returned=0)
 
     try:
-        resp = requests.get(TRENDFORCE_NEWS_URL, headers=HEADERS, timeout=15)
+        resp = _get_with_retry(TRENDFORCE_NEWS_URL)
         # 與 feedparser 一致：有轉址時記第一段的轉址碼
         history = getattr(resp, "history", None) or []
         final_url = getattr(resp, "url", None)
@@ -269,7 +283,7 @@ def fetch_trendforce(known_urls: set[str] | None = None, stats: dict | None = No
     page_2_note = None
     if next_url:
         try:
-            resp = requests.get(next_url, headers=HEADERS, timeout=15)
+            resp = _get_with_retry(next_url)
             resp.raise_for_status()
             page_items, _ = _parse_trendforce_list(resp.text)
             candidates.extend(page_items)
