@@ -14,9 +14,11 @@ import argparse
 import smtplib
 import logging
 import os
+import re
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
+from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 from database import get_recent_articles, get_source_health
@@ -50,6 +52,47 @@ def _rule_score(article: dict) -> int:
     """rule_score 可能為 None（尚未跑過規則式評分的舊資料），視為 0（併入低訊號層）"""
     score = article.get("rule_score")
     return score if score is not None else 0
+
+
+# 網址裡的日期：/2026/11/20/（TrendForce 等）與 DIGITIMES 的 a20261120XX
+_URL_DATE_RES = [
+    re.compile(r"/(20\d{2})[/-](\d{2})[/-](\d{2})(?:/|-|$)"),
+    re.compile(r"/a(20\d{2})(\d{2})(\d{2})[A-Z]{2}\d+"),
+]
+
+
+def _url_date(url: str) -> str:
+    for rx in _URL_DATE_RES:
+        m = rx.search(url or "")
+        if m:
+            y, mo, d = m.groups()
+            if 1 <= int(mo) <= 12 and 1 <= int(d) <= 31:
+                return f"{y}-{mo}-{d}"
+    return ""
+
+
+def _fmt_date(article: dict) -> str:
+    """
+    週報裡每篇的日期：統一成 YYYY-MM-DD（台灣日期）。
+    RSS 原始字串（'Mon, 23 Nov 2026 04:08:29 GMT'）轉成台灣日期；已是 ISO 的取前 10 碼；
+    解析不了就原樣印出。網址含日期且不同時，另標「網址日期」
+    （DIGITIMES RSS 的日期常比網址日期晚 1–2 天）。
+    """
+    raw = (article.get("published") or "").strip()
+    shown = raw
+    if raw:
+        try:
+            dt = parsedate_to_datetime(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            shown = dt.astimezone(TPE).strftime("%Y-%m-%d")
+        except (TypeError, ValueError, IndexError):
+            if re.match(r"^\d{4}-\d{2}-\d{2}", raw):
+                shown = raw[:10]
+    u = _url_date(article.get("url", ""))
+    if u and u != shown:
+        shown = f"{shown}（網址日期 {u}）" if shown else f"網址日期 {u}"
+    return shown
 
 
 def _truncate(text: str, n: int) -> str:
@@ -203,7 +246,7 @@ def render_evidence_pack(articles: list[dict], stats: dict) -> str:
         for a in sorted(sec_articles, key=lambda a: (a.get("ticker") or "", a.get("published") or "")):
             lines.append(
                 f"- **{a.get('ticker', '')}** {a.get('filing_type', '')} · "
-                f"{a.get('published', '')} · [原文]({a.get('url', '')})"
+                f"{_fmt_date(a)} · [原文]({a.get('url', '')})"
             )
     else:
         lines.append("（本期無資料：觀察名單本期無財報類 8-K／10-Q，不代表沒有其他申報）")
@@ -221,7 +264,7 @@ def render_evidence_pack(articles: list[dict], stats: dict) -> str:
         for a in high:
             label = SOURCE_META.get(a.get("source_type"), {}).get("label", a.get("source_type", ""))
             lines.append(f"#### [{_rule_score(a)}] {a.get('title', '')}")
-            lines.append(f"{a.get('published', '')} · {label} · [原文]({a.get('url', '')})")
+            lines.append(f"{_fmt_date(a)} · {label} · [原文]({a.get('url', '')})")
             lines.append("")
             full_content = a.get("full_content") or ""
             if full_content:
@@ -244,7 +287,7 @@ def render_evidence_pack(articles: list[dict], stats: dict) -> str:
             summary = _truncate(a.get("summary") or "", 300)
             lines.append(
                 f"- **[{_rule_score(a)}] {a.get('title', '')}** · {label} · "
-                f"{a.get('published', '')} · [原文]({a.get('url', '')})"
+                f"{_fmt_date(a)} · [原文]({a.get('url', '')})"
             )
             if summary:
                 lines.append(f"  {summary}")

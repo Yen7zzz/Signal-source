@@ -131,3 +131,12 @@ def test_period_bounds_explicit_date_unchanged():
     # --date 指定週日：仍照舊往回對齊到該週週一（不套用週日規則）
     start, end = pipeline_digest._period_bounds("2026-11-29")
     assert end.strftime("%Y-%m-%d") == "2026-11-23"
+
+
+# ── 週報日期統一 ISO，並標出不同的網址日期 ───────────────────
+def test_fmt_date():
+    f = pipeline_digest._fmt_date
+    assert f({"published": "Mon, 23 Nov 2026 20:08:29 GMT",
+              "url": "https://www.digitimes.com/news/a20261120VL204/x.html"}) == "2026-11-24（網址日期 2026-11-20）"
+    assert f({"published": "2026-11-27", "url": "https://www.trendforce.com/news/2026/11/27/news-x/"}) == "2026-11-27"
+    assert f({"published": "", "url": ""}) == ""
