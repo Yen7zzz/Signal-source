@@ -2,7 +2,11 @@ name: 📡 每日情報收集
 
 on:
   schedule:
-    - cron: '0 0 * * *'   # 每天 UTC 00:00（台灣時間早上 08:00）
+    # 2026-12-10：GitHub 排程常晚 5–24 小時才開跑（工作本身只跑 2–10 分鐘，延遲全在排隊），
+    # UTC 00:00 又是最擁擠的時段。改成兩個非整點時段，誰先開跑誰收集；
+    # 另一個時段開跑時，若最近 16 小時內已收集過就直接結束（見「判斷是否需要收集」）。
+    - cron: '23 23 * * *'   # 主要：UTC 23:23 = 台灣 07:23
+    - cron: '23 11 * * *'   # 備援：UTC 11:23 = 台灣 19:23
   workflow_dispatch:        # 手動觸發，方便測試
 
 permissions:
@@ -21,22 +25,43 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: 判斷是否需要收集
+        id: guard
+        # 最近一次「每日情報更新」提交在 16 小時內就跳過（手動觸發一律執行）。
+        # checkout 只抓最新一個提交；最新提交不是每日更新時（例如程式修改），照常執行。
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "手動觸發，一律執行"; echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          LAST=$(git log -1 --format=%ct --grep="每日情報更新" -- data/industry_radar.db || true)
+          NOW=$(date -u +%s)
+          if [ -n "$LAST" ] && [ $((NOW - LAST)) -lt $((16 * 3600)) ]; then
+            echo "最近一次收集在 $(( (NOW - LAST) / 3600 )) 小時前，跳過"; echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: 設定 Python 環境
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
 
       - name: 安裝套件
+        if: steps.guard.outputs.skip != 'true'
         run: pip install -r requirements.txt
 
       - name: 建立必要資料夾
+        if: steps.guard.outputs.skip != 'true'
         run: mkdir -p data logs
 
       - name: 執行每日情報收集
+        if: steps.guard.outputs.skip != 'true'
         run: python pipeline_collect.py
 
       - name: 檢查來源異常（有異常就寄告警信）
+        if: steps.guard.outputs.skip != 'true'
         env:
           EMAIL_SENDER:    ${{ secrets.EMAIL_SENDER }}
           EMAIL_PASSWORD:  ${{ secrets.EMAIL_PASSWORD }}
@@ -44,6 +69,7 @@ jobs:
         run: python ci_notify.py check-daily
 
       - name: 儲存資料庫回 GitHub
+        if: steps.guard.outputs.skip != 'true'
         run: |
           git config user.name "IndustryRadar Bot"
           git config user.email "action@github.com"
