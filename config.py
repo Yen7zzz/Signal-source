@@ -17,6 +17,48 @@ EVIDENCE_FULL_TEXT_THRESHOLD = 7    # >= 此分數內嵌 full_content
 EVIDENCE_SUMMARY_THRESHOLD   = 4    # >= 此分數內嵌 RSS summary
 EVIDENCE_FULL_TEXT_CHARS     = 1000 # full_content 內嵌字數上限
 
+# 高訊號層名額與「只有導言」的分數上限（2026-12-10，維修清單 SC-1）
+# 補關鍵字後高訊號層從 25 則膨脹到 62 則，其中 40 則是只有導言的 DIGITIMES，高層分不出輕重。
+EVIDENCE_HIGH_MAX            = 20   # 高訊號層最多幾則，超過的依序降到中訊號層
+EVIDENCE_HIGH_MAX_NON_FULL   = 6    # 其中「沒有全文」（只有導言／只有標題）的最多幾則（約 1/3）
+EVIDENCE_PARTIAL_SCORE_CAP   = 6    # content_completeness 不是 full（只有導言／只有標題）的條目，週報分數上限
+                                    # ——但命中 WATCH_COMPANIES 的不受此上限（持股新聞寧可多留）
+# 同分時的來源優先順序（一手來源在前）；沒列到的排最後
+EVIDENCE_SOURCE_PRIORITY = [
+    "sec_edgar", "trendforce", "semianalysis", "next_platform", "semi_engineering",
+    "eetimes", "fabricated_knowledge", "digitimes", "serve_the_home", "toms_hardware",
+]
+
+# 收錄窗口外的舊文（維修清單 SS-10）：網址日期或 RSS 發布日（取較早者）早於本期起點超過
+# 這個天數，就移到週報的「舊聞」區（DIGITIMES 的 RSS 日期常比網址日期晚 1–4 天）
+EVIDENCE_STALE_GRACE_DAYS    = 2
+
+# 持股／關注公司（rule_scorer：標題命中任一 +WATCH_COMPANY_BONUS；維修清單 SC-2）
+# 原本「nvidia」只算一般關鍵字 +1，Samsung、Intel、AMD、Broadcom、KLA、AWS 都不在表上，
+# 第一大持股的董事會／聽證新聞大多落在 4–6 分。增減持股時改這裡。
+# 每項是正規表示式，不分大小寫；"(?-i:...)" 內要大小寫完全相同（KLA、AMD、AWS 這種短字）
+WATCH_COMPANIES = {
+    "NVDA": [r"\bnvidia\b", r"\bjensen huang\b", r"\bhuang\b", r"\bblackwell\b", r"\bgb[23]00\b", r"\bvera rubin\b"],
+    "MU":   [r"\bmicron\b"],
+    "TSM":  [r"\btsmc\b", r"taiwan semiconductor"],
+    "SKHY": [r"\bsk ?hynix\b", r"\bhynix\b"],
+    "KLAC": [r"(?-i:\bKLA\b)", r"kla corp"],
+    "AVGO": [r"\bbroadcom\b"],
+    "GOOG": [r"\bgoogle\b", r"\balphabet\b"],
+    "Samsung": [r"\bsamsung\b"],
+    "Intel":   [r"\bintel\b"],
+    "AMD":     [r"(?-i:\bAMD\b)"],
+    "AWS":     [r"(?-i:\bAWS\b)", r"amazon web services"],
+}
+WATCH_COMPANY_BONUS = 2
+# 公司治理／法律類詞（命中任一 +GOVERNANCE_BONUS）
+GOVERNANCE_KEYWORDS = [
+    r"\binvestigat(?:e|es|ed|ion|ions)\b", r"\bprobes?\b", r"\bsubpoena", r"\bresign(?:s|ed|ation)?\b",
+    r"material weakness", r"\bsmuggl(?:e|ed|ing|er|ers)\b", r"\bindict", r"\blawsuits?\b",
+    r"\btestimony\b", r"\bhearings?\b", r"\baccused\b", r"\bspy\b", r"(?-i:\bSEC\b)", r"\bwillful blindness\b",
+]
+GOVERNANCE_BONUS = 1
+
 # ── Email 設定 ────────────────────────────────────────────────
 EMAIL_SENDER    = os.environ.get("EMAIL_SENDER", "")
 EMAIL_PASSWORD  = os.environ.get("EMAIL_PASSWORD", "")       # Gmail App Password
@@ -71,6 +113,7 @@ WATCHLIST = {
     "ASML": {"name": "ASML Holding",     "sec_cik": "0000937966"},
     "AMAT": {"name": "Applied Materials","sec_cik": "0000006951"},
     "LRCX": {"name": "Lam Research",     "sec_cik": "0000707549"},
+    "KLAC": {"name": "KLA",              "sec_cik": "0000319201"},   # 2026-12-10 加入（持股）
 
     # ── 亞洲廠商（無 SEC，靠 TrendForce / SemiAnalysis 追蹤）─
     "000660.KS": {"name": "SK Hynix",    "sec_cik": ""},
@@ -129,7 +172,9 @@ SEC_USER_AGENT   = os.environ.get("SEC_USER_AGENT", "IndustryRadar jason071491@g
 # 2026-11 的 collect_runs 顯示 DIGITIMES 每天過濾後有 27–69 篇、Tom's 13–38 篇，
 # 上限 10 讓大部分文章永遠漏收（每天只跑一次、只拿當下最新的 10 篇）。
 # 提高到 50；重複文章由網址去重與標題去重擋掉。
-MAX_ARTICLES_PER_SOURCE = 50
+# 2026-12-10：DIGITIMES 在 12/1、12/4、12/9 過濾後有 53–55 篇，仍被截到 50
+# （GitHub 排程晚跑時，兩次收集之間累積的文章更多），再提高到 100。
+MAX_ARTICLES_PER_SOURCE = 100
 
 # 撈幾天內的文章生成週報
 DIGEST_DAYS = 7

@@ -5,6 +5,9 @@ is_junk(title, source_type) -> bool
 """
 
 import re
+
+from config import WATCH_COMPANIES, WATCH_COMPANY_BONUS, GOVERNANCE_KEYWORDS, GOVERNANCE_BONUS
+
 SOURCE_BASE = {
     'sec_edgar': 7,
     'semianalysis': 7,
@@ -25,7 +28,9 @@ POSITIVE_KEYWORDS = [
     'capex', 'fab', 'capacity', 'expansion', 'mass production', 'yield', 'yields',
     'shortage', 'shortages', 'supply chain', 'price hike', 'foundry',
     '2nm', '3nm', '1.4nm', '18a', 'node',
-    'tsmc', 'sk hynix', 'hynix', 'micron', 'kioxia', 'ymtc', 'smic', 'asml',
+    # tsmc／sk hynix／hynix／micron 移到 config.WATCH_COMPANIES（+2，只算一次）；
+    # 原本 'sk hynix' 與 'hynix' 會同時命中，等於重複加分
+    'kioxia', 'ymtc', 'smic', 'asml',
     'applied materials', 'lam research', 'rapidus', 'tokyo electron',
     '10-q', '8-k', 'earnings', 'guidance',
 ]
@@ -40,7 +45,8 @@ POSITIVE_WORD_KEYWORDS = [
     'price', 'prices', 'pricing', 'contract price', 'contract prices',
     'spot price', 'spot prices', 'stabilize', 'stabilise', 'downturn', 'boom',
     'export control', 'export controls', 'sanction', 'sanctions',
-    'tariff', 'tariffs', 'ceo', 'trendforce', 'nvidia',
+    'tariff', 'tariffs', 'ceo', 'trendforce',
+    # 'nvidia' 移到 config.WATCH_COMPANIES（+2）
 ]
 _POSITIVE_WORD_RES = [re.compile(r'\b' + re.escape(kw) + r'\b') for kw in POSITIVE_WORD_KEYWORDS]
 
@@ -50,6 +56,26 @@ NEGATIVE_KEYWORDS = [
     'keyboard', 'monitor', 'gaming', 'steam', 'console',
     'deal', 'deals', 'save', 'discount', 'msrp', 'sale', 'prime day', 'off', 'now just',
 ]
+
+# 持股／關注公司與治理類詞：在 POS_CAP 之外另外加分（2026-12-10，維修清單 SC-2）。
+# 比對原始標題、不分大小寫；樣式內寫 (?-i:...) 的部分要大小寫完全相同。
+_WATCH_COMPANY_RES = {
+    name: [re.compile(p, re.IGNORECASE) for p in patterns]
+    for name, patterns in WATCH_COMPANIES.items()
+}
+_GOVERNANCE_RES = [re.compile(p, re.IGNORECASE) for p in GOVERNANCE_KEYWORDS]
+
+
+def watch_company_hits(title: str) -> list[str]:
+    """標題命中哪些持股／關注公司（config.WATCH_COMPANIES 的鍵）"""
+    title = title or ''
+    return [name for name, rxs in _WATCH_COMPANY_RES.items() if any(rx.search(title) for rx in rxs)]
+
+
+def governance_hit(title: str) -> bool:
+    title = title or ''
+    return any(rx.search(title) for rx in _GOVERNANCE_RES)
+
 
 POS_CAP = 4
 NEG_CAP = 4
@@ -85,6 +111,10 @@ def score_by_rules(title: str, source_type: str) -> int:
     neg_score = min(neg_hits, NEG_CAP)
 
     score = base + pos_score - neg_score
+    if watch_company_hits(title):
+        score += WATCH_COMPANY_BONUS
+    if governance_hit(title):
+        score += GOVERNANCE_BONUS
 
     if _hard_cap_hit(title):
         score = min(score, HARD_CAP_SCORE)
