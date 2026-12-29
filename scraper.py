@@ -101,6 +101,10 @@ def _feed_meta(feed, configured_url: str) -> dict:
         error_msg = "feed 0 條目"
         if feed.get("bozo_exception") is not None:
             error_msg += f": {feed.bozo_exception!r}"
+        # 收到 HTML 代表對方回的是網頁（擋爬蟲頁、維護頁）而不是 RSS，記下來方便判斷
+        content_type = (feed.get("headers") or {}).get("content-type")
+        if content_type:
+            error_msg += f" [content-type: {content_type}]"
 
     return {
         "status":                status,
@@ -111,6 +115,29 @@ def _feed_meta(feed, configured_url: str) -> dict:
         "feed_newest_published": _to_utc_str(max(times)) if times else None,
         "feed_oldest_published": _to_utc_str(min(times)) if times else None,
     }
+
+
+# ── RSS 抓取（含重試）────────────────────────────────────────
+# 2026-12 Next Platform 偶發 HTTP 403（12-21、12-26）與「HTTP 200 但內容不是 RSS」（12-29），
+# 前兩次隔天都自行恢復 → 失敗時在同一次執行內等一下再試，不要等到隔天
+FEED_RETRY_DELAYS = (15, 45)      # 第 1、2 次重試前各等幾秒
+FEED_NO_RETRY_STATUS = {404, 410}  # 網址已失效，重試沒有意義
+
+
+def _parse_feed(url: str):
+    """
+    feedparser.parse + 重試。HTTP >= 400、連線失敗、0 條目都算失敗；
+    重試用完就回傳最後一次結果，由 _feed_meta() 照常判定 error。
+    """
+    feed = feedparser.parse(url)
+    for delay in FEED_RETRY_DELAYS:
+        meta = _feed_meta(feed, url)
+        if meta["status"] == "ok" or meta["http_status"] in FEED_NO_RETRY_STATUS:
+            break
+        print(f"   ↳ {meta['error_msg']}，{delay} 秒後重試：{url}")
+        time.sleep(delay)
+        feed = feedparser.parse(url)
+    return feed
 
 
 def _is_relevant(text: str, keywords: list[str] = None) -> bool:
@@ -131,7 +158,7 @@ def fetch_semianalysis(stats: dict | None = None) -> list[dict]:
     """
     articles = []
     try:
-        feed = feedparser.parse(SEMIANALYSIS_RSS)
+        feed = _parse_feed(SEMIANALYSIS_RSS)
         _fill_stats(stats, **_feed_meta(feed, SEMIANALYSIS_RSS))
         for entry in feed.entries[:MAX_ARTICLES_PER_SOURCE]:
             title = entry.get("title", "").strip()
@@ -348,7 +375,7 @@ def fetch_digitimes(stats: dict | None = None) -> list[dict]:
     articles = []
     passed = 0
     try:
-        feed = feedparser.parse(DIGITIMES_RSS)
+        feed = _parse_feed(DIGITIMES_RSS)
         _fill_stats(stats, **_feed_meta(feed, DIGITIMES_RSS))
         for entry in feed.entries:
             title = entry.get("title", "").strip()
@@ -582,7 +609,7 @@ def _fetch_rss(
     articles = []
     passed = 0
     try:
-        feed = feedparser.parse(rss_url)
+        feed = _parse_feed(rss_url)
         _fill_stats(stats, **_feed_meta(feed, rss_url))
         for entry in feed.entries:
             title   = entry.get("title", "").strip()
