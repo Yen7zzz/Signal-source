@@ -78,6 +78,7 @@ def fake_feed(monkeypatch):
 
     monkeypatch.setattr(scraper.feedparser, "parse", fake_parse)
     monkeypatch.setattr(scraper.requests, "get", no_network)
+    monkeypatch.setattr(scraper.time, "sleep", lambda s: None)  # 失敗重試不真的等
     return state
 
 
